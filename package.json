@@ -1,0 +1,65 @@
+{
+	"name": "n8n-nodes-watchgoose",
+	"version": "0.1.0",
+	"description": "Official Watchgoose integration for n8n: monitor cron jobs, scheduled workflows, AI agents, and backups with dead man's switch heartbeats.",
+	"license": "MIT",
+	"homepage": "https://watchgoose.com/guides/n8n-workflow-monitoring/",
+	"keywords": [
+		"n8n-community-node-package",
+		"watchgoose",
+		"cron",
+		"heartbeat",
+		"monitoring",
+		"dead-mans-switch",
+		"backup",
+		"alerting",
+		"ai-agents"
+	],
+	"author": {
+		"name": "Bartek Rutkowski",
+		"email": "bartek@watchgoose.com"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/pixeware/n8n-nodes-watchgoose.git"
+	},
+	"bugs": {
+		"url": "https://github.com/pixeware/n8n-nodes-watchgoose/issues"
+	},
+	"publishConfig": {
+		"access": "public"
+	},
+	"scripts": {
+		"build": "n8n-node build",
+		"build:watch": "tsc --watch",
+		"dev": "n8n-node dev",
+		"lint": "n8n-node lint",
+		"lint:fix": "n8n-node lint --fix",
+		"release": "n8n-node release",
+		"prepublishOnly": "n8n-node prerelease"
+	},
+	"files": [
+		"dist"
+	],
+	"n8n": {
+		"n8nNodesApiVersion": 1,
+		"strict": true,
+		"credentials": [
+			"dist/credentials/WatchgooseApi.credentials.js"
+		],
+		"nodes": [
+			"dist/nodes/Watchgoose/Watchgoose.node.js",
+			"dist/nodes/WatchgooseTrigger/WatchgooseTrigger.node.js"
+		]
+	},
+	"devDependencies": {
+		"@n8n/node-cli": "*",
+		"eslint": "9.32.0",
+		"prettier": "3.6.2",
+		"release-it": "^21.1.0",
+		"typescript": "5.9.2"
+	},
+	"peerDependencies": {
+		"n8n-workflow": "*"
+	}
+}
