@@ -13,12 +13,17 @@ import { NodeApiError, NodeConnectionTypes, NodeOperationError } from 'n8n-workf
 
 import type { WatchgooseCheck, WatchgooseFlip } from './GenericFunctions';
 import {
+	assertValidCheckIdentifier,
+	CHECK_ID_REGEX_SOURCE,
 	formatCheckOutput,
 	getWatchgooseBaseUrl,
 	resolveCheckUuid,
+	sanitizeIdentifierToUniqueKey,
+	sanitizePingOutput,
 	searchChecks,
 	sendWatchgoosePing,
 	watchgooseApiRequest,
+	watchgooseApiTextRequest,
 } from './GenericFunctions';
 
 const checkResourceLocator: INodeProperties = {
@@ -31,7 +36,16 @@ const checkResourceLocator: INodeProperties = {
 	displayOptions: {
 		show: {
 			resource: ['check'],
-			operation: ['delete', 'get', 'getFlips', 'getPings', 'pause', 'resume', 'update'],
+			operation: [
+				'delete',
+				'get',
+				'getFlips',
+				'getPingBody',
+				'getPings',
+				'pause',
+				'resume',
+				'update',
+			],
 		},
 	},
 	modes: [
@@ -46,16 +60,17 @@ const checkResourceLocator: INodeProperties = {
 			},
 		},
 		{
-			displayName: 'By ID',
+			displayName: 'By Key or UUID',
 			name: 'id',
 			type: 'string',
-			placeholder: 'e.g. 00000000-0000-4000-8000-000000000000',
+			placeholder: 'e.g. 22fcf0cd2cf07841d4214d6a14b2b28c1e15be24',
 			validation: [
 				{
 					type: 'regex',
 					properties: {
-						regex: '^[0-9a-zA-Z_-]{8,64}$',
-						errorMessage: 'Not a valid Watchgoose check UUID or unique key',
+						regex: CHECK_ID_REGEX_SOURCE,
+						errorMessage:
+							'Must be a 40-character lowercase hex unique_key or a 36-character UUID',
 					},
 				},
 			],
@@ -89,16 +104,17 @@ const pingCheckResourceLocator: INodeProperties = {
 			},
 		},
 		{
-			displayName: 'By UUID',
+			displayName: 'By Key or UUID',
 			name: 'id',
 			type: 'string',
-			placeholder: 'e.g. 00000000-0000-4000-8000-000000000000',
+			placeholder: 'e.g. 22fcf0cd2cf07841d4214d6a14b2b28c1e15be24',
 			validation: [
 				{
 					type: 'regex',
 					properties: {
-						regex: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
-						errorMessage: 'Must be a valid 36-character check UUID',
+						regex: CHECK_ID_REGEX_SOURCE,
+						errorMessage:
+							'Must be a 40-character lowercase hex unique_key or a 36-character UUID',
 					},
 				},
 			],
@@ -187,13 +203,14 @@ export class Watchgoose implements INodeType {
 					{
 						name: 'Get',
 						value: 'get',
-						description: 'Retrieve a single check by UUID or unique key',
+						description: 'Retrieve a single check by unique key or UUID',
 						action: 'Get check',
 					},
 					{
 						name: 'Get Flips',
 						value: 'getFlips',
-						description: 'Retrieve status flip history for a check',
+						description:
+							'Retrieve binary status-change records (up=1 became up; up=0 left up to down, paused, or new)',
 						action: 'Get flips for check',
 					},
 					{
@@ -203,9 +220,16 @@ export class Watchgoose implements INodeType {
 						action: 'Get many checks',
 					},
 					{
+						name: 'Get Ping Body',
+						value: 'getPingBody',
+						description: 'Retrieve the logged plain-text diagnostic body of a specific ping',
+						action: 'Get ping body for check',
+					},
+					{
 						name: 'Get Pings',
 						value: 'getPings',
-						description: 'Retrieve recent logged pings for a check',
+						description:
+							'Retrieve recent logged pings for a check (up to plan retention limit, max 1,000 per request)',
 						action: 'Get pings for check',
 					},
 					{
@@ -284,6 +308,24 @@ export class Watchgoose implements INodeType {
 			checkResourceLocator,
 
 			{
+				displayName: 'Ping Number',
+				name: 'pingNumber',
+				type: 'number',
+				required: true,
+				default: 1,
+				typeOptions: {
+					minValue: 1,
+				},
+				description: 'Sequential ping number (n) from Get Pings whose body to fetch',
+				displayOptions: {
+					show: {
+						resource: ['check'],
+						operation: ['getPingBody'],
+					},
+				},
+			},
+
+			{
 				displayName: 'Name',
 				name: 'name',
 				type: 'string',
@@ -312,6 +354,10 @@ export class Watchgoose implements INodeType {
 					},
 				},
 				options: [
+					{
+						name: 'Grace Time',
+						value: 'grace',
+					},
 					{
 						name: 'Name',
 						value: 'name',
@@ -424,7 +470,7 @@ export class Watchgoose implements INodeType {
 				},
 			},
 
-			// Return All / Limit for Get Many, Get Flips, Get Pings, Channel Get Many
+			// Return All / Limit for Check Get Many & Get Flips
 			{
 				displayName: 'Return All',
 				name: 'returnAll',
@@ -434,7 +480,7 @@ export class Watchgoose implements INodeType {
 				displayOptions: {
 					show: {
 						resource: ['check'],
-						operation: ['getAll', 'getFlips', 'getPings'],
+						operation: ['getAll', 'getFlips'],
 					},
 				},
 			},
@@ -450,11 +496,46 @@ export class Watchgoose implements INodeType {
 				displayOptions: {
 					show: {
 						resource: ['check'],
-						operation: ['getAll', 'getFlips', 'getPings'],
+						operation: ['getAll', 'getFlips'],
 						returnAll: [false],
 					},
 				},
 			},
+
+			// Return All / Limit for Check Get Pings (capped at 1,000 by Watchgoose API)
+			{
+				displayName: 'Return All',
+				name: 'returnAll',
+				type: 'boolean',
+				default: false,
+				description: 'Whether to return all results or only up to a given limit',
+				displayOptions: {
+					show: {
+						resource: ['check'],
+						operation: ['getPings'],
+					},
+				},
+			},
+			{
+				displayName: 'Limit',
+				name: 'limit',
+				type: 'number',
+				default: 50,
+				typeOptions: {
+					minValue: 1,
+					maxValue: 1000,
+				},
+				description: 'Max number of results to return',
+				displayOptions: {
+					show: {
+						resource: ['check'],
+						operation: ['getPings'],
+						returnAll: [false],
+					},
+				},
+			},
+
+			// Return All / Limit for Channel Get Many
 			{
 				displayName: 'Return All',
 				name: 'returnAll',
@@ -523,7 +604,7 @@ export class Watchgoose implements INodeType {
 						default: '*',
 						placeholder: 'e.g. *',
 						description:
-							'Comma-separated channel UUIDs to assign, "*" for all channels, or empty for none',
+							'Comma-separated channel UUIDs or exact names to assign, "*" for all channels, or empty for none',
 					},
 					{
 						displayName: 'Description',
@@ -570,8 +651,9 @@ export class Watchgoose implements INodeType {
 						name: 'slug',
 						type: 'string',
 						default: '',
-						placeholder: 'e.g. nightlyDatabaseBackup',
-						description: 'Custom URL-friendly slug used with the project ping key',
+						placeholder: 'e.g. nightly-database-backup',
+						description:
+							'Custom lowercase URL-friendly slug (a-z, 0-9, hyphens, underscores) used with the project ping key',
 					},
 					{
 						displayName: 'Success Keywords',
@@ -612,7 +694,8 @@ export class Watchgoose implements INodeType {
 						type: 'string',
 						default: '',
 						placeholder: 'e.g. *',
-						description: 'Comma-separated channel UUIDs to assign, or "*" for all channels',
+						description:
+							'Comma-separated channel UUIDs or exact names to assign, "*" for all channels, or empty for none',
 					},
 					{
 						displayName: 'Description',
@@ -663,8 +746,8 @@ export class Watchgoose implements INodeType {
 						name: 'slug',
 						type: 'string',
 						default: '',
-						placeholder: 'e.g. nightlyDatabaseBackup',
-						description: 'Updated slug for the check',
+						placeholder: 'e.g. nightly-database-backup',
+						description: 'Updated lowercase slug for the check (a-z, 0-9, hyphens, underscores)',
 					},
 					{
 						displayName: 'Tags',
@@ -715,7 +798,7 @@ export class Watchgoose implements INodeType {
 						name: 'slug',
 						type: 'string',
 						default: '',
-						placeholder: 'e.g. nightlyBackup',
+						placeholder: 'e.g. nightly-backup',
 						description: 'Filter checks matching this exact slug',
 					},
 					{
@@ -854,8 +937,8 @@ export class Watchgoose implements INodeType {
 				type: 'string',
 				required: true,
 				default: '',
-				placeholder: 'e.g. nightlyBackup',
-				description: 'URL-friendly slug of the target check',
+				placeholder: 'e.g. nightly-backup',
+				description: 'Lowercase URL-friendly slug of the target check (a-z, 0-9, hyphens, underscores)',
 				displayOptions: {
 					show: {
 						resource: ['ping'],
@@ -979,6 +1062,7 @@ export class Watchgoose implements INodeType {
 	async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
 		const items = this.getInputData();
 		const returnData: INodeExecutionData[] = [];
+		const baseUrl = await getWatchgooseBaseUrl.call(this);
 
 		for (let i = 0; i < items.length; i++) {
 			try {
@@ -995,17 +1079,17 @@ export class Watchgoose implements INodeType {
 
 						const body: IDataObject = {
 							name,
-							grace,
+							grace: Math.trunc(grace),
 						};
 
 						if (scheduleType === 'cron') {
 							body.schedule = (this.getNodeParameter('schedule', i) as string).trim();
 							body.tz = (this.getNodeParameter('tz', i) as string).trim() || 'UTC';
 						} else {
-							body.timeout = this.getNodeParameter('timeout', i) as number;
+							body.timeout = Math.trunc(this.getNodeParameter('timeout', i) as number);
 						}
 
-						if (additionalFields.channels !== undefined && additionalFields.channels !== '') {
+						if (additionalFields.channels !== undefined) {
 							body.channels = additionalFields.channels;
 						}
 						if (additionalFields.desc !== undefined && additionalFields.desc !== '') {
@@ -1024,7 +1108,7 @@ export class Watchgoose implements INodeType {
 							body.methods = additionalFields.methods ? 'POST' : '';
 						}
 						if (additionalFields.slug !== undefined && additionalFields.slug !== '') {
-							body.slug = additionalFields.slug;
+							body.slug = String(additionalFields.slug).trim();
 						}
 						if (additionalFields.success_kw !== undefined && additionalFields.success_kw !== '') {
 							body.success_kw = additionalFields.success_kw;
@@ -1035,6 +1119,15 @@ export class Watchgoose implements INodeType {
 
 						if (operation === 'upsert') {
 							const uniqueBy = this.getNodeParameter('uniqueBy', i) as string[];
+							for (const field of uniqueBy) {
+								if (body[field] === undefined) {
+									throw new NodeOperationError(
+										this.getNode(),
+										`Match By includes "${field}", so "${field}" must also be set on this check (for example via Additional Fields or Simple Interval mode).`,
+										{ itemIndex: i },
+									);
+								}
+							}
 							if (uniqueBy.length > 0) {
 								body.unique = uniqueBy;
 							}
@@ -1048,20 +1141,23 @@ export class Watchgoose implements INodeType {
 						)) as WatchgooseCheck;
 
 						returnData.push({
-							json: formatCheckOutput(created, simplify),
+							json: formatCheckOutput(created, simplify, baseUrl),
 							pairedItem: { item: i },
 						});
 					} else if (operation === 'get') {
-						const checkId = this.getNodeParameter('checkId', i, '', { extractValue: true }) as string;
+						const rawCheckId = this.getNodeParameter('checkId', i, '', {
+							extractValue: true,
+						}) as string;
+						const checkId = assertValidCheckIdentifier(rawCheckId, this.getNode(), i);
 						const simplify = this.getNodeParameter('simplify', i) as boolean;
 						const check = (await watchgooseApiRequest.call(
 							this,
 							'GET',
-							`/checks/${encodeURIComponent(checkId.trim())}`,
+							`/checks/${encodeURIComponent(checkId)}`,
 						)) as WatchgooseCheck;
 
 						returnData.push({
-							json: formatCheckOutput(check, simplify),
+							json: formatCheckOutput(check, simplify, baseUrl),
 							pairedItem: { item: i },
 						});
 					} else if (operation === 'getAll') {
@@ -1091,7 +1187,7 @@ export class Watchgoose implements INodeType {
 
 						for (const check of checks) {
 							returnData.push({
-								json: formatCheckOutput(check, simplify),
+								json: formatCheckOutput(check, simplify, baseUrl),
 								pairedItem: { item: i },
 							});
 						}
@@ -1101,9 +1197,23 @@ export class Watchgoose implements INodeType {
 						const updateFields = this.getNodeParameter('updateFields', i, {}) as IDataObject;
 						const { uuid } = await resolveCheckUuid.call(this, checkId, i);
 
+						const nonEmptyOnlyFields = new Set(['name', 'schedule', 'tz']);
 						const body: IDataObject = {};
 						for (const [key, val] of Object.entries(updateFields)) {
-							if (val !== undefined && val !== '') {
+							if (val === undefined) {
+								continue;
+							}
+							if (nonEmptyOnlyFields.has(key) && String(val).trim() === '') {
+								continue;
+							}
+							if ((key === 'grace' || key === 'timeout') && typeof val === 'number') {
+								body[key] = Math.trunc(val);
+							} else if (
+								typeof val === 'string' &&
+								(key === 'schedule' || key === 'tz' || key === 'slug')
+							) {
+								body[key] = val.trim();
+							} else {
 								body[key] = val;
 							}
 						}
@@ -1116,7 +1226,7 @@ export class Watchgoose implements INodeType {
 						)) as WatchgooseCheck;
 
 						returnData.push({
-							json: formatCheckOutput(updated, simplify),
+							json: formatCheckOutput(updated, simplify, baseUrl),
 							pairedItem: { item: i },
 						});
 					} else if (operation === 'pause') {
@@ -1132,7 +1242,7 @@ export class Watchgoose implements INodeType {
 						)) as WatchgooseCheck;
 
 						returnData.push({
-							json: formatCheckOutput(paused, simplify),
+							json: formatCheckOutput(paused, simplify, baseUrl),
 							pairedItem: { item: i },
 						});
 					} else if (operation === 'resume') {
@@ -1148,12 +1258,12 @@ export class Watchgoose implements INodeType {
 						)) as WatchgooseCheck;
 
 						returnData.push({
-							json: formatCheckOutput(resumed, simplify),
+							json: formatCheckOutput(resumed, simplify, baseUrl),
 							pairedItem: { item: i },
 						});
 					} else if (operation === 'delete') {
 						const checkId = this.getNodeParameter('checkId', i, '', { extractValue: true }) as string;
-						const { uuid } = await resolveCheckUuid.call(this, checkId, i);
+						const { uuid, uniqueKey } = await resolveCheckUuid.call(this, checkId, i);
 
 						await watchgooseApiRequest.call(
 							this,
@@ -1164,14 +1274,18 @@ export class Watchgoose implements INodeType {
 						returnData.push({
 							json: {
 								deleted: true,
-								id: uuid,
+								unique_key: uniqueKey,
 							},
 							pairedItem: { item: i },
 						});
 					} else if (operation === 'getFlips') {
-						const checkId = this.getNodeParameter('checkId', i, '', { extractValue: true }) as string;
+						const rawCheckId = this.getNodeParameter('checkId', i, '', {
+							extractValue: true,
+						}) as string;
+						const trimmedId = assertValidCheckIdentifier(rawCheckId, this.getNode(), i);
 						const returnAll = this.getNodeParameter('returnAll', i) as boolean;
 						const flipFilters = this.getNodeParameter('flipFilters', i, {}) as IDataObject;
+						const safeUniqueKey = sanitizeIdentifierToUniqueKey(trimmedId);
 
 						const qs: IDataObject = {};
 						if (typeof flipFilters.seconds === 'number' && flipFilters.seconds > 0) {
@@ -1187,7 +1301,7 @@ export class Watchgoose implements INodeType {
 						const res = await watchgooseApiRequest.call(
 							this,
 							'GET',
-							`/checks/${encodeURIComponent(checkId.trim())}/flips/`,
+							`/checks/${encodeURIComponent(trimmedId)}/flips/`,
 							undefined,
 							qs,
 						);
@@ -1202,10 +1316,9 @@ export class Watchgoose implements INodeType {
 							const isUp = String(flip.up) === '1' || flip.up === true;
 							returnData.push({
 								json: {
-									checkId: checkId.trim(),
+									unique_key: safeUniqueKey,
 									timestamp: flip.timestamp,
-									up: isUp,
-									status: isUp ? 'up' : 'down',
+									up: isUp ? 1 : 0,
 								},
 								pairedItem: { item: i },
 							});
@@ -1213,7 +1326,7 @@ export class Watchgoose implements INodeType {
 					} else if (operation === 'getPings') {
 						const checkId = this.getNodeParameter('checkId', i, '', { extractValue: true }) as string;
 						const returnAll = this.getNodeParameter('returnAll', i) as boolean;
-						const { uuid } = await resolveCheckUuid.call(this, checkId, i);
+						const { uuid, uniqueKey } = await resolveCheckUuid.call(this, checkId, i);
 
 						const res = await watchgooseApiRequest.call(
 							this,
@@ -1229,10 +1342,31 @@ export class Watchgoose implements INodeType {
 
 						for (const ping of pings) {
 							returnData.push({
-								json: ping,
+								json: {
+									unique_key: uniqueKey,
+									...sanitizePingOutput(ping),
+								},
 								pairedItem: { item: i },
 							});
 						}
+					} else if (operation === 'getPingBody') {
+						const checkId = this.getNodeParameter('checkId', i, '', { extractValue: true }) as string;
+						const pingNumber = Math.max(1, Math.trunc(this.getNodeParameter('pingNumber', i) as number));
+						const { uuid, uniqueKey } = await resolveCheckUuid.call(this, checkId, i);
+
+						const bodyText = await watchgooseApiTextRequest.call(
+							this,
+							`/checks/${encodeURIComponent(uuid)}/pings/${pingNumber}/body`,
+						);
+
+						returnData.push({
+							json: {
+								unique_key: uniqueKey,
+								n: pingNumber,
+								body: bodyText,
+							},
+							pairedItem: { item: i },
+						});
 					}
 				} else if (resource === 'ping' && operation === 'send') {
 					const targetMode = this.getNodeParameter('targetMode', i) as string;
@@ -1243,22 +1377,27 @@ export class Watchgoose implements INodeType {
 						{},
 					) as IDataObject;
 
-					const baseUrl = await getWatchgooseBaseUrl.call(this);
-
 					let targetPath: string;
-					let targetIdentifier: string;
+					let safeTargetIdentifier: string;
 					if (targetMode === 'slug') {
 						const pingKey = (this.getNodeParameter('pingKey', i) as string).trim();
 						const pingSlug = (this.getNodeParameter('pingSlug', i) as string).trim();
+						if (!/^[a-z0-9_-]+$/.test(pingSlug)) {
+							throw new NodeOperationError(
+								this.getNode(),
+								'Check Slug must contain only lowercase letters, numbers, hyphens, and underscores (a-z, 0-9, -, _).',
+								{ itemIndex: i },
+							);
+						}
 						targetPath = `/ping/${encodeURIComponent(pingKey)}/${encodeURIComponent(pingSlug)}`;
-						targetIdentifier = pingSlug;
+						safeTargetIdentifier = pingSlug;
 					} else {
 						const pingCheckId = this.getNodeParameter('pingCheckId', i, '', {
 							extractValue: true,
 						}) as string;
-						const { uuid } = await resolveCheckUuid.call(this, pingCheckId, i);
+						const { uuid, uniqueKey } = await resolveCheckUuid.call(this, pingCheckId, i);
 						targetPath = `/ping/${encodeURIComponent(uuid)}`;
-						targetIdentifier = uuid;
+						safeTargetIdentifier = uniqueKey;
 					}
 
 					let suffix = '';
@@ -1306,7 +1445,7 @@ export class Watchgoose implements INodeType {
 					returnData.push({
 						json: {
 							ok: true,
-							target: targetIdentifier,
+							target: safeTargetIdentifier,
 							signal,
 							response: pingResponse,
 						},

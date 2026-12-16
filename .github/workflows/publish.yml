@@ -55,7 +55,6 @@
 name: Publish
 
 on:
-  workflow_dispatch:
   push:
     tags:
       # Matches 0.1.0, 1.2.3, 2.0.0-rc.1, v0.1.0, etc.
@@ -82,8 +81,22 @@ jobs:
           node-version: '24'
           cache: 'npm'
 
+      - name: Verify tag matches package.json version
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          pkg_version="$(node -p 'require("./package.json").version')"
+          if [ "$tag_version" != "$pkg_version" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json version ${pkg_version}."
+            exit 1
+          fi
+
       - name: Install dependencies
         run: 'npm ci'
+
+      - name: Build and run regression tests
+        run: |
+          npm run build
+          npm test
 
       - name: Release
         # Publishes to npm with a provenance attestation (requires id-token: write above).

@@ -6,15 +6,50 @@ import type {
 	IPollFunctions,
 	JsonObject,
 } from 'n8n-workflow';
-import { NodeApiError, NodeConnectionTypes } from 'n8n-workflow';
+import { NodeApiError, NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 
-import type { WatchgooseCheck, WatchgooseFlip } from '../Watchgoose/GenericFunctions';
+import type { WatchgooseCheck } from '../Watchgoose/GenericFunctions';
 import {
-	extractCheckUuid,
+	assertValidCheckIdentifier,
+	CHECK_ID_REGEX_SOURCE,
+	extractCheckUniqueKey,
 	formatCheckOutput,
+	getWatchgooseBaseUrl,
+	sanitizeIdentifierToUniqueKey,
 	searchChecks,
 	watchgooseApiRequest,
 } from '../Watchgoose/GenericFunctions';
+
+function matchesTransitionDirection(
+	direction: string,
+	previousStatus: string | undefined,
+	currentStatus: string,
+): boolean {
+	if (previousStatus === currentStatus) {
+		return false;
+	}
+
+	// For a newly created check discovered after the initial baseline poll,
+	// only fire if it is already Down.
+	if (previousStatus === undefined) {
+		return currentStatus === 'down' && direction !== 'up';
+	}
+
+	if (direction === 'down') {
+		return currentStatus === 'down';
+	}
+
+	if (direction === 'up') {
+		return currentStatus === 'up' && previousStatus === 'down';
+	}
+
+	if (direction === 'upOrDown') {
+		return currentStatus === 'down' || (currentStatus === 'up' && previousStatus === 'down');
+	}
+
+	// direction === 'any': emit every true status change (up, down, grace, paused, new)
+	return true;
+}
 
 export class WatchgooseTrigger implements INodeType {
 	description: INodeTypeDescription = {
@@ -24,7 +59,8 @@ export class WatchgooseTrigger implements INodeType {
 		group: ['trigger'],
 		version: 1,
 		subtitle: '={{$parameter["event"]}}',
-		description: 'Starts the workflow when a Watchgoose check flips status or becomes unhealthy',
+		description:
+			'Polls Watchgoose check status and starts the workflow when a check changes status or becomes unhealthy',
 		defaults: {
 			name: 'Watchgoose Trigger',
 		},
@@ -46,9 +82,10 @@ export class WatchgooseTrigger implements INodeType {
 				default: 'checkFlipped',
 				options: [
 					{
-						name: 'Check Status Flipped',
+						name: 'Check Status Changed',
 						value: 'checkFlipped',
-						description: 'Triggers when a check transitions between Up and Down',
+						description:
+							'Triggers when an observed check status transitions (for example into Down or back to Up)',
 					},
 					{
 						name: 'Check Unhealthy (Down or Late)',
@@ -62,8 +99,8 @@ export class WatchgooseTrigger implements INodeType {
 				name: 'scope',
 				type: 'options',
 				required: true,
-				default: 'singleCheck',
-				description: 'Whether to watch a single check or all checks in the project',
+				default: 'allChecks',
+				description: 'Whether to watch a single check or all checks in the project (1 API request per poll)',
 				displayOptions: {
 					show: {
 						event: ['checkFlipped'],
@@ -86,7 +123,7 @@ export class WatchgooseTrigger implements INodeType {
 				type: 'resourceLocator',
 				default: { mode: 'list', value: '' },
 				required: true,
-				description: 'The Watchgoose check to monitor for status flips',
+				description: 'The Watchgoose check to monitor for status transitions',
 				displayOptions: {
 					show: {
 						event: ['checkFlipped'],
@@ -105,10 +142,20 @@ export class WatchgooseTrigger implements INodeType {
 						},
 					},
 					{
-						displayName: 'By ID',
+						displayName: 'By Key or UUID',
 						name: 'id',
 						type: 'string',
-						placeholder: 'e.g. 00000000-0000-4000-8000-000000000000',
+						placeholder: 'e.g. 22fcf0cd2cf07841d4214d6a14b2b28c1e15be24',
+						validation: [
+							{
+								type: 'regex',
+								properties: {
+									regex: CHECK_ID_REGEX_SOURCE,
+									errorMessage:
+										'Must be a 40-character lowercase hex unique_key or a 36-character UUID',
+								},
+							},
+						],
 					},
 				],
 			},
@@ -144,8 +191,8 @@ export class WatchgooseTrigger implements INodeType {
 						displayName: 'Transition Direction',
 						name: 'direction',
 						type: 'options',
-						default: 'any',
-						description: 'Filter status flips by transition direction',
+						default: 'upOrDown',
+						description: 'Which status transitions should trigger the workflow',
 						displayOptions: {
 							show: {
 								'/event': ['checkFlipped'],
@@ -153,7 +200,7 @@ export class WatchgooseTrigger implements INodeType {
 						},
 						options: [
 							{
-								name: 'Any (Up or Down)',
+								name: 'All Status Changes (Up, Down, Grace, Paused, New)',
 								value: 'any',
 							},
 							{
@@ -161,7 +208,11 @@ export class WatchgooseTrigger implements INodeType {
 								value: 'down',
 							},
 							{
-								name: 'Up (Recovered) Only',
+								name: 'Down or Recovered to Up',
+								value: 'upOrDown',
+							},
+							{
+								name: 'Up (Recovered From Down) Only',
 								value: 'up',
 							},
 						],
@@ -182,39 +233,31 @@ export class WatchgooseTrigger implements INodeType {
 		const event = this.getNodeParameter('event') as string;
 		const filters = this.getNodeParameter('filters', {}) as IDataObject;
 		const isManual = this.getMode() === 'manual';
-		const nowEpoch = Math.floor(Date.now() / 1000);
 
 		try {
+			const baseUrl = await getWatchgooseBaseUrl.call(this);
+			const tagFilter = typeof filters.tag === 'string' ? filters.tag.trim() : '';
+
 			if (event === 'checkFlipped') {
 				const scope = this.getNodeParameter('scope') as string;
-				const direction = (filters.direction as string) || 'any';
-				const tagFilter = typeof filters.tag === 'string' ? filters.tag.trim() : '';
+				const direction = (filters.direction as string) || 'upOrDown';
 
-				const lastPollEpoch =
-					typeof staticData.lastFlipEpoch === 'number' ? staticData.lastFlipEpoch : nowEpoch;
-				const seenFlipKeys = Array.isArray(staticData.seenFlipKeys)
-					? (staticData.seenFlipKeys as string[])
-					: [];
-				const seenSet = new Set<string>(seenFlipKeys);
-
-				const targetChecks: Array<{ id: string; name: string; slug: string; tags: string }> = [];
+				let checks: WatchgooseCheck[] = [];
+				let fallbackId = '0'.repeat(40);
 
 				if (scope === 'singleCheck') {
-					const checkId = (
-						this.getNodeParameter('checkId', '', { extractValue: true }) as string
-					).trim();
+					const rawCheckId = this.getNodeParameter('checkId', '', {
+						extractValue: true,
+					}) as string;
+					const checkId = assertValidCheckIdentifier(rawCheckId, this.getNode());
+					fallbackId = sanitizeIdentifierToUniqueKey(checkId);
 					const check = (await watchgooseApiRequest.call(
 						this,
 						'GET',
 						`/checks/${encodeURIComponent(checkId)}`,
 					)) as WatchgooseCheck;
 					if (!tagFilter || (check.tags ?? '').split(/\s+/).includes(tagFilter)) {
-						targetChecks.push({
-							id: checkId,
-							name: check.name ?? checkId,
-							slug: check.slug ?? '',
-							tags: check.tags ?? '',
-						});
+						checks = [check];
 					}
 				} else {
 					const qs: IDataObject = {};
@@ -222,110 +265,100 @@ export class WatchgooseTrigger implements INodeType {
 						qs.tag = tagFilter;
 					}
 					const res = await watchgooseApiRequest.call(this, 'GET', '/checks/', undefined, qs);
-					const checks = Array.isArray(res.checks) ? (res.checks as WatchgooseCheck[]) : [];
-					for (const check of checks) {
-						const id = extractCheckUuid(check) ?? check.unique_key;
-						if (id) {
-							targetChecks.push({
-								id,
-								name: check.name ?? id,
-								slug: check.slug ?? '',
-								tags: check.tags ?? '',
-							});
-						}
-					}
+					checks = Array.isArray(res.checks) ? (res.checks as WatchgooseCheck[]) : [];
 				}
 
-				const emitted: IDataObject[] = [];
-				let maxSeenEpoch = lastPollEpoch;
+				const previousStates =
+					typeof staticData.previousFlippedStates === 'object' &&
+					staticData.previousFlippedStates !== null
+						? (staticData.previousFlippedStates as Record<string, string>)
+						: {};
+				const isFirstRun = staticData.initializedFlipped !== true;
 
-				for (const target of targetChecks) {
-					const qs: IDataObject = isManual
-						? {}
-						: { start: Math.max(0, lastPollEpoch - 5) };
-					const flipRes = await watchgooseApiRequest.call(
-						this,
-						'GET',
-						`/checks/${encodeURIComponent(target.id)}/flips/`,
-						undefined,
-						qs,
-					);
-					const flips = Array.isArray(flipRes.flips) ? (flipRes.flips as WatchgooseFlip[]) : [];
+				const nextStates: Record<string, string> = {};
+				const transitions: IDataObject[] = [];
+				const formattedChecks: IDataObject[] = [];
 
-					for (const flip of flips) {
-						const isUp = String(flip.up) === '1' || flip.up === true;
-						const status = isUp ? 'up' : 'down';
-						if (direction === 'down' && status !== 'down') {
-							continue;
-						}
-						if (direction === 'up' && status !== 'up') {
-							continue;
-						}
+				for (const check of checks) {
+					const uniqueKey = extractCheckUniqueKey(check) ?? fallbackId;
+					const currentStatus = check.status ?? 'new';
+					nextStates[uniqueKey] = currentStatus;
 
-						const flipKey = `${target.id}:${flip.timestamp}:${status}`;
-						const flipEpoch = Math.floor(Date.parse(flip.timestamp) / 1000);
+					const formatted = formatCheckOutput(check, true, baseUrl);
+					if (!formatted.unique_key) {
+						formatted.unique_key = uniqueKey;
+					}
+					formattedChecks.push(formatted);
 
-						if (!isManual) {
-							if (seenSet.has(flipKey)) {
-								continue;
-							}
-							if (Number.isFinite(flipEpoch) && flipEpoch < lastPollEpoch) {
-								continue;
-							}
-						}
-
-						if (Number.isFinite(flipEpoch) && flipEpoch > maxSeenEpoch) {
-							maxSeenEpoch = flipEpoch;
-						}
-						seenSet.add(flipKey);
-
-						emitted.push({
-							checkId: target.id,
-							name: target.name,
-							slug: target.slug,
-							tags: target.tags,
-							timestamp: flip.timestamp,
-							up: isUp,
-							status,
+					const prevStatus = previousStates[uniqueKey];
+					if (!isFirstRun && matchesTransitionDirection(direction, prevStatus, currentStatus)) {
+						transitions.push({
+							...formatted,
+							previous_status: prevStatus ?? 'new',
+							observed_at: new Date().toISOString(),
 						});
 					}
 				}
 
 				if (!isManual) {
-					staticData.lastFlipEpoch = Math.max(nowEpoch, maxSeenEpoch);
-					staticData.seenFlipKeys = Array.from(seenSet).slice(-500);
+					staticData.previousFlippedStates = nextStates;
+					staticData.initializedFlipped = true;
 				}
 
-				if (emitted.length === 0) {
-					if (isManual) {
-						const fallbackCheck = targetChecks[0];
-						return [
-							this.helpers.returnJsonArray([
-								{
-									checkId: fallbackCheck?.id ?? '00000000-0000-4000-8000-000000000000',
-									name: fallbackCheck?.name ?? 'Sample Watchgoose Check',
-									slug: fallbackCheck?.slug ?? 'sample-watchgoose-check',
-									tags: fallbackCheck?.tags ?? '',
-									timestamp: new Date().toISOString(),
-									up: direction === 'up',
-									status: direction === 'up' ? 'up' : 'down',
-									sample: true,
-								},
-							]),
-						];
+				if (isManual) {
+					if (transitions.length > 0) {
+						return [this.helpers.returnJsonArray(transitions.slice(0, 5))];
 					}
+					const sampleBase = formattedChecks[0];
+					let sampleStatus: string;
+					let samplePrev: string;
+					if (direction === 'up') {
+						sampleStatus = 'up';
+						samplePrev = 'down';
+					} else if (direction === 'any' && sampleBase?.status === 'down') {
+						sampleStatus = 'up';
+						samplePrev = 'down';
+					} else {
+						sampleStatus = 'down';
+						samplePrev =
+							typeof sampleBase?.status === 'string' &&
+							sampleBase.status &&
+							sampleBase.status !== 'down'
+								? sampleBase.status
+								: 'up';
+					}
+					return [
+						this.helpers.returnJsonArray([
+							sampleBase
+								? {
+										...sampleBase,
+										status: sampleStatus,
+										previous_status: samplePrev,
+										observed_at: new Date().toISOString(),
+										sample: true,
+									}
+								: {
+										unique_key: fallbackId,
+										name: 'Sample Watchgoose Check',
+										slug: 'sample-watchgoose-check',
+										status: sampleStatus,
+										previous_status: samplePrev,
+										observed_at: new Date().toISOString(),
+										sample: true,
+									},
+						]),
+					];
+				}
+
+				if (transitions.length === 0) {
 					return null;
 				}
 
-				emitted.sort((a, b) =>
-					String(a.timestamp ?? '').localeCompare(String(b.timestamp ?? '')),
-				);
-				return [this.helpers.returnJsonArray(isManual ? emitted.slice(-5) : emitted)];
+				return [this.helpers.returnJsonArray(transitions)];
 			}
 
 			// event === 'checkUnhealthy'
 			const includeGrace = filters.includeGrace === true;
-			const tagFilter = typeof filters.tag === 'string' ? filters.tag.trim() : '';
 			const qs: IDataObject = {};
 			if (tagFilter) {
 				qs.tag = tagFilter;
@@ -346,27 +379,27 @@ export class WatchgooseTrigger implements INodeType {
 			const currentlyUnhealthy: IDataObject[] = [];
 
 			for (const check of checks) {
-				const id = extractCheckUuid(check) ?? check.unique_key;
-				if (!id) {
+				const uniqueKey = extractCheckUniqueKey(check);
+				if (!uniqueKey) {
 					continue;
 				}
 				const status = check.status ?? 'new';
-				nextStates[id] = status;
+				nextStates[uniqueKey] = status;
 
-				const isTargetStatus =
-					status === 'down' || (includeGrace && status === 'grace');
+				const isTargetStatus = status === 'down' || (includeGrace && status === 'grace');
 				if (!isTargetStatus) {
 					continue;
 				}
 
-				const formatted = formatCheckOutput(check, true);
+				const formatted = formatCheckOutput(check, true, baseUrl);
 				currentlyUnhealthy.push(formatted);
 
-				const prev = previousStates[id];
+				const prev = previousStates[uniqueKey];
 				if (!isFirstRun && prev !== status) {
 					newlyUnhealthy.push({
 						...formatted,
-						previous_status: prev ?? 'unknown',
+						previous_status: prev ?? 'new',
+						observed_at: new Date().toISOString(),
 					});
 				}
 			}
@@ -381,15 +414,25 @@ export class WatchgooseTrigger implements INodeType {
 					return [this.helpers.returnJsonArray(currentlyUnhealthy.slice(0, 5))];
 				}
 				const first = checks[0];
+				const firstPrev =
+					first?.status && first.status !== 'down' ? first.status : 'up';
 				return [
 					this.helpers.returnJsonArray([
 						first
-							? { ...formatCheckOutput(first, true), sample: true }
+							? {
+									...formatCheckOutput(first, true, baseUrl),
+									status: 'down',
+									previous_status: firstPrev,
+									observed_at: new Date().toISOString(),
+									sample: true,
+								}
 							: {
-									id: '00000000-0000-4000-8000-000000000000',
+									unique_key: '0'.repeat(40),
 									name: 'Sample Watchgoose Check',
 									slug: 'sample-watchgoose-check',
 									status: 'down',
+									previous_status: 'up',
+									observed_at: new Date().toISOString(),
 									sample: true,
 								},
 					]),
@@ -402,6 +445,9 @@ export class WatchgooseTrigger implements INodeType {
 
 			return [this.helpers.returnJsonArray(newlyUnhealthy)];
 		} catch (error) {
+			if (error instanceof NodeOperationError) {
+				throw new NodeOperationError(this.getNode(), error.message);
+			}
 			throw new NodeApiError(this.getNode(), error as JsonObject);
 		}
 	}

@@ -1,9 +1,9 @@
 {
 	"name": "n8n-nodes-watchgoose",
 	"version": "0.1.0",
-	"description": "Official Watchgoose integration for n8n: monitor cron jobs, scheduled workflows, AI agents, and backups with dead man's switch heartbeats.",
+	"description": "Watchgoose integration for n8n: monitor cron jobs, scheduled workflows, AI agents, and backups with dead man's switch heartbeats.",
 	"license": "MIT",
-	"homepage": "https://watchgoose.com/guides/n8n-workflow-monitoring/",
+	"homepage": "https://watchgoose.com/docs/api/",
 	"keywords": [
 		"n8n-community-node-package",
 		"watchgoose",
@@ -17,7 +17,8 @@
 	],
 	"author": {
 		"name": "Bartek Rutkowski",
-		"email": "bartek@watchgoose.com"
+		"email": "bartek@watchgoose.com",
+		"url": "https://watchgoose.com/"
 	},
 	"repository": {
 		"type": "git",
@@ -35,6 +36,7 @@
 		"dev": "n8n-node dev",
 		"lint": "n8n-node lint",
 		"lint:fix": "n8n-node lint --fix",
+		"test": "node --test test/watchgoose.test.mjs",
 		"release": "n8n-node release",
 		"prepublishOnly": "n8n-node prerelease"
 	},
