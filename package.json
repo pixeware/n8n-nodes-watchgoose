@@ -1,6 +1,6 @@
 {
 	"name": "n8n-nodes-watchgoose",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"description": "Watchgoose integration for n8n: monitor cron jobs, scheduled workflows, AI agents, and backups with dead man's switch heartbeats.",
 	"license": "MIT",
 	"homepage": "https://watchgoose.com/docs/api/",

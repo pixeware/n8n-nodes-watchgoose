@@ -1,6 +1,6 @@
 # n8n-nodes-watchgoose
 
-[Watchgoose](https://watchgoose.com) community node package for [n8n](https://n8n.io).
+Verified [Watchgoose](https://watchgoose.com) community node package for [n8n](https://n8n.io) (available on **n8n Cloud** and **self-hosted n8n**).
 
 Monitor cron jobs, scheduled n8n workflows, autonomous AI agents, and database backups with dead man's switch heartbeats—create and manage Simple interval, 5-field Cron, or systemd `OnCalendar` checks, send `/start`, `success`, `/fail`, `/log`, or numeric exit-status heartbeats, and trigger n8n incident workflows when a check changes status.
 
@@ -15,10 +15,10 @@ Monitor cron jobs, scheduled n8n workflows, autonomous AI agents, and database b
 
 ## Installation
 
-Follow the [installation guide](https://docs.n8n.io/integrations/community-nodes/installation/) in the n8n community nodes documentation.
+`n8n-nodes-watchgoose` is an **n8n Verified Community Node**:
 
-- **Self-Hosted n8n (Community Nodes):** Once published on npm, open **Settings → Community Nodes → Install** and enter `n8n-nodes-watchgoose`.
-- **n8n Cloud:** Installing via the `+` Nodes panel on n8n Cloud requires n8n's Verified Community Node review approval first.
+- **n8n Cloud & Self-Hosted (Canvas Nodes Panel):** Make sure **Verified Community Nodes** are enabled in your n8n Admin Panel, open any workflow canvas, click **`+`**, search for **Watchgoose**, and click **Install**.
+- **Self-Hosted n8n (Settings Panel):** Open **Settings → Community Nodes → Install** and enter `n8n-nodes-watchgoose` (see the [community nodes installation guide](https://docs.n8n.io/integrations/community-nodes/installation/)).
 
 ## Nodes & Operations
 
